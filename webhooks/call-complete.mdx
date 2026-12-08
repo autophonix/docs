@@ -3,6 +3,11 @@ title: "call.complete Webhook"
 description: "Receive call transcripts and recordings when calls end"
 ---
 
+<Warning>
+  This page is out of date and no longer maintained. The current version is
+  [thunderphone.com/docs/webhooks/call-complete](https://thunderphone.com/docs/webhooks/call-complete).
+</Warning>
+
 The `call.complete` webhook fires when a call ends. Use it to receive transcripts, recording URLs, and call metadata for logging, analytics, or follow-up actions.
 
 ## Webhook Payload
@@ -104,80 +109,85 @@ The `transcripts` array contains all conversation turns with timestamps:
 
 ## Example Handler
 
+Check the `X-ThunderPhone-Signature` header against the raw body before you
+parse the event or act on it (see [Signature Verification](/webhooks/overview#signature-verification)).
+Without the check, anyone who learns your webhook URL can send a fake
+completion and trigger your follow-up actions. This is the maintained example
+from the [current documentation](https://thunderphone.com/docs/webhooks/call-complete#example-handler),
+which also covers the timestamped `X-ThunderPhone-Signature-V2` header
+([Verify webhook signatures](https://thunderphone.com/docs/guides/verify-webhook-signatures)).
+Current deliveries use the event types `telephony.complete` and `web.complete`.
+
 <CodeGroup>
-```python Python
-from fastapi import FastAPI, Request
+```python Python (FastAPI)
+import hashlib
+import hmac
 import json
+import os
+
+from fastapi import FastAPI, HTTPException, Request
 
 app = FastAPI()
+SECRET = os.environ["THUNDERPHONE_WEBHOOK_SECRET"]
+
+def verify(body: bytes, signature: str) -> bool:
+    expected = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature or "")
 
 @app.post("/thunderphone-webhook")
 async def webhook(request: Request):
-    event = await request.json()
-    
-    if event["type"] == "call.complete":
+    body = await request.body()
+    if not verify(body, request.headers.get("X-ThunderPhone-Signature", "")):
+        raise HTTPException(status_code=401)
+
+    event = json.loads(body)
+    if event["type"] in ("telephony.complete", "web.complete"):
         data = event["data"]
-        
-        # Log call summary
-        print(f"Call {data['call_id']} ended: {data['end_reason']}")
-        
-        # Extract user messages for analysis
-        user_messages = [
-            t["content"] 
-            for t in data["transcripts"] 
-            if t["role"] == "user"
-        ]
-        
-        # Save to database
-        await save_call_record(
+        # Endpoint deliveries use "transcripts"; the legacy webhook uses "history".
+        turns = data.get("transcripts") or data.get("history") or []
+        await persist_call_record(
             call_id=data["call_id"],
-            from_number=data["from_number"],
-            transcripts=data["transcripts"],
-            recording_url=data["recording_url"]
+            turns=turns,
+            recording_url=data.get("recording_url"),
         )
-        
-        # Trigger follow-up actions
-        if data["end_reason"] == "transfer":
-            await notify_team(data["transfer_number"], data["call_id"])
-    
-    return {"status": "ok"}
+        if data["end_reason"] in ("ai_transfer", "ai_warm_transfer"):
+            await notify_team(data.get("transfer_number"), data["call_id"])
+    return {"ok": True}
 ```
 
-```javascript Node.js
-const express = require('express');
+```javascript Node.js (Express)
+import crypto from "node:crypto";
+import express from "express";
+
 const app = express();
+const SECRET = process.env.THUNDERPHONE_WEBHOOK_SECRET;
 
-app.use(express.json());
+function verify(body, signature) {
+  const expected = crypto.createHmac("sha256", SECRET).update(body).digest("hex");
+  return signature &&
+    crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+}
 
-app.post('/thunderphone-webhook', async (req, res) => {
-  const event = req.body;
-  
-  if (event.type === 'call.complete') {
-    const { call_id, from_number, transcripts, recording_url, end_reason } = event.data;
-    
-    console.log(`Call ${call_id} ended: ${end_reason}`);
-    
-    // Extract user messages
-    const userMessages = transcripts
-      .filter(t => t.role === 'user')
-      .map(t => t.content);
-    
-    // Save to database
-    await saveCallRecord({
-      callId: call_id,
-      fromNumber: from_number,
-      transcripts,
-      recordingUrl: recording_url
-    });
-    
-    // Trigger follow-up
-    if (end_reason === 'transfer') {
-      await notifyTeam(event.data.transfer_number, call_id);
+app.post(
+  "/thunderphone-webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    if (!verify(req.body, req.header("X-ThunderPhone-Signature"))) {
+      return res.sendStatus(401);
     }
-  }
-  
-  res.json({ status: 'ok' });
-});
+    const event = JSON.parse(req.body.toString("utf8"));
+    if (["telephony.complete", "web.complete"].includes(event.type)) {
+      const data = event.data;
+      // Endpoint deliveries use "transcripts"; the legacy webhook uses "history".
+      const turns = data.transcripts ?? data.history ?? [];
+      await persistCallRecord({ ...data, turns });
+      if (["ai_transfer", "ai_warm_transfer"].includes(data.end_reason)) {
+        await notifyTeam(data.transfer_number, data.call_id);
+      }
+    }
+    res.json({ ok: true });
+  },
+);
 ```
 </CodeGroup>
 
