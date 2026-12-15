@@ -112,11 +112,17 @@ The `transcripts` array contains all conversation turns with timestamps:
 Check the `X-ThunderPhone-Signature` header against the raw body before you
 parse the event or act on it (see [Signature Verification](/webhooks/overview#signature-verification)).
 Without the check, anyone who learns your webhook URL can send a fake
-completion and trigger your follow-up actions. This is the maintained example
-from the [current documentation](https://thunderphone.com/docs/webhooks/call-complete#example-handler),
+completion and trigger your follow-up actions. A malformed or missing
+signature gets a 401, never a server error. These examples are adapted from the
+[current documentation](https://thunderphone.com/docs/webhooks/call-complete#example-handler),
 which also covers the timestamped `X-ThunderPhone-Signature-V2` header
 ([Verify webhook signatures](https://thunderphone.com/docs/guides/verify-webhook-signatures)).
-Current deliveries use the event types `telephony.complete` and `web.complete`.
+
+This page documents the `call.complete` event. Current deliveries use the event
+types `telephony.complete` and `web.complete` with the same `data` fields, so
+the handlers below accept all three. Transfers show up as the `end_reason`
+`transfer` on this page and as `ai_transfer` or `ai_warm_transfer` in current
+deliveries.
 
 <CodeGroup>
 ```python Python (FastAPI)
@@ -130,9 +136,14 @@ from fastapi import FastAPI, HTTPException, Request
 app = FastAPI()
 SECRET = os.environ["THUNDERPHONE_WEBHOOK_SECRET"]
 
+COMPLETE_EVENTS = ("call.complete", "telephony.complete", "web.complete")
+TRANSFER_REASONS = ("transfer", "ai_transfer", "ai_warm_transfer")
+
 def verify(body: bytes, signature: str) -> bool:
     expected = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature or "")
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str input,
+    # and returns False (no exception) when the lengths differ.
+    return hmac.compare_digest(expected.encode(), (signature or "").encode())
 
 @app.post("/thunderphone-webhook")
 async def webhook(request: Request):
@@ -141,7 +152,7 @@ async def webhook(request: Request):
         raise HTTPException(status_code=401)
 
     event = json.loads(body)
-    if event["type"] in ("telephony.complete", "web.complete"):
+    if event.get("type") in COMPLETE_EVENTS:
         data = event["data"]
         # Endpoint deliveries use "transcripts"; the legacy webhook uses "history".
         turns = data.get("transcripts") or data.get("history") or []
@@ -150,7 +161,7 @@ async def webhook(request: Request):
             turns=turns,
             recording_url=data.get("recording_url"),
         )
-        if data["end_reason"] in ("ai_transfer", "ai_warm_transfer"):
+        if data.get("end_reason") in TRANSFER_REASONS:
             await notify_team(data.get("transfer_number"), data["call_id"])
     return {"ok": True}
 ```
@@ -161,11 +172,19 @@ import express from "express";
 
 const app = express();
 const SECRET = process.env.THUNDERPHONE_WEBHOOK_SECRET;
+const COMPLETE_EVENTS = ["call.complete", "telephony.complete", "web.complete"];
+const TRANSFER_REASONS = ["transfer", "ai_transfer", "ai_warm_transfer"];
 
 function verify(body, signature) {
-  const expected = crypto.createHmac("sha256", SECRET).update(body).digest("hex");
-  return signature &&
-    crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+  if (typeof signature !== "string" || !Buffer.isBuffer(body)) return false;
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", SECRET).update(body).digest("hex"),
+  );
+  const given = Buffer.from(signature);
+  // timingSafeEqual throws on buffers of different lengths, so a malformed
+  // signature such as "x" must be rejected before the comparison.
+  if (given.length !== expected.length) return false;
+  return crypto.timingSafeEqual(expected, given);
 }
 
 app.post(
@@ -176,12 +195,12 @@ app.post(
       return res.sendStatus(401);
     }
     const event = JSON.parse(req.body.toString("utf8"));
-    if (["telephony.complete", "web.complete"].includes(event.type)) {
+    if (COMPLETE_EVENTS.includes(event.type)) {
       const data = event.data;
       // Endpoint deliveries use "transcripts"; the legacy webhook uses "history".
       const turns = data.transcripts ?? data.history ?? [];
       await persistCallRecord({ ...data, turns });
-      if (["ai_transfer", "ai_warm_transfer"].includes(data.end_reason)) {
+      if (TRANSFER_REASONS.includes(data.end_reason)) {
         await notifyTeam(data.transfer_number, data.call_id);
       }
     }
